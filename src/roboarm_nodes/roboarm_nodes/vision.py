@@ -3,7 +3,10 @@
 The scanning half of upd-rasp-stream-tcp, as a ROS node. It no longer opens
 the camera: frames come from camera_node's topic. Per frame:
 
-    zbar (qr.Scanner)  -> every code in view
+    zbar (qr.Scanner)  -> every code in view; when it finds none, every
+                          `qr_retry_interval` s: zbar on the frame scaled by
+                          `qr_retry_zoom`, then OpenCV's WeChat decoder (small
+                          or soft codes on labels photographed from afar)
       new read         -> /vision/qr (JSON) and, for part links,
                           iFurn -> parts.csv -> /vision/part (JSON), off-thread
       allowed code     -> solvePnP on its four corners (code side `qr_size`)
@@ -40,10 +43,13 @@ from tf2_geometry_msgs import do_transform_pose_stamped
 from roboarm_nodes.overlay import Osd
 from roboarm_nodes.labels import LabelReader, Tesseract
 from roboarm_nodes.parts import PartRecorder, append_row
-from roboarm_nodes.qr import Scanner
+from roboarm_nodes.qr import Code, Scanner
 
 # Integer luma weights (BT.601, /256): the cost of turning an RGB frame into
 # the Y800 plane zbar reads, without a float pass over every pixel.
+# Short links on "Реставрація дверей" labels lead to no part page, but carry
+# the label's number: https://q.ifurn.pro/a/1/o/46GRjlAj/cc/60844/sz/350*200/...
+SHORT_LINK_NUMBER = re.compile(r'^https?://[\w.-]*ifurn\.pro/a/.*?/cc/(\d+)(?:/|$)')
 LUMA = {'rgb8': (77, 150, 29), 'rgba8': (77, 150, 29), 'bgr8': (29, 150, 77), 'bgra8': (29, 150, 77)}
 CHANNELS = {'mono8': 1, 'rgb8': 3, 'bgr8': 3, 'rgba8': 4, 'bgra8': 4}
 
@@ -94,6 +100,22 @@ def area(corners):
     return 0.5 * abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
 
 
+def square_or_none(corners, shape):
+    """WeChat's corners as a list, or [] when they are not a QR's outline.
+
+    Without its CNN models the WeChat decoder sometimes decodes a code yet
+    reports the whole frame as where it was. The payload is still good; a
+    pose from such corners is not, so the code is kept without corners.
+    """
+    points = np.asarray(corners, dtype=np.float64).reshape(-1, 2)
+    if len(points) != 4 or not np.isfinite(points).all():
+        return []
+    sides = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1)
+    if sides.min() < 8 or sides.max() > 2 * sides.min() or area(points) > 0.25 * shape[0] * shape[1]:
+        return []
+    return [(float(x), float(y)) for x, y in points]
+
+
 class Vision(Node):
     def __init__(self):
         super().__init__('vision_node')
@@ -102,6 +124,7 @@ class Vision(Node):
             'demo_radius': 0.3, 'demo_height': 0.1,
             'qr_size': 0.04, 'target_pattern': r'^https?://(2qi\.us|[\w.-]*ifurn\.pro)/',
             'max_reprojection_px': 3.0, 'repeat_after': 5.0,
+            'qr_retry_interval': 0.5, 'qr_retry_zoom': 2.0,
             'record_parts': True, 'parts_csv': '~/.local/share/roboarm/parts.csv', 'fetch_timeout': 10.0,
             'osd_hold': 5.0,
             'label_ocr': True, 'ocr_languages': 'ukr+rus+eng', 'ocr_interval': 3.0, 'ocr_quiet': 2.0,
@@ -134,6 +157,18 @@ class Vision(Node):
             except ImportError:
                 self.get_logger().error('OpenCV is missing: QR codes are read and recorded, '
                                         'but no /vision/target_pose is published')
+        # Second chance for codes zbar misses at frame size (see retry_scan).
+        self.short_link_number = (None, -math.inf)  # (number, when seen)
+        self.offer_number = None
+        self.retry_time = -math.inf
+        self.retry_wait = 0.0
+        self.retry_codes = []
+        self.wechat = None
+        if self.cv2 is not None and hasattr(self.cv2, 'wechat_qrcode_WeChatQRCode'):
+            try:
+                self.wechat = self.cv2.wechat_qrcode_WeChatQRCode()
+            except self.cv2.error as exc:
+                self.get_logger().warning(f'WeChat QR decoder unavailable: {exc}')
         self.recorder = None
         if not self.demo and param('record_parts'):
             path = os.path.expanduser(param('parts_csv'))
@@ -160,6 +195,11 @@ class Vision(Node):
 
     def on_label(self, row, text, orientation):
         # Runs on the label reader thread.
+        number = self.offer_number
+        if not row.get('order_id') and number:
+            # OCR missed the number; the label's own QR link, read just
+            # before this frame went to OCR, has it.
+            row['order_id'] = number
         if self.parts_csv:
             try:
                 append_row(self.parts_csv, row)
@@ -193,16 +233,62 @@ class Vision(Node):
         except ValueError as exc:
             self.get_logger().warning(f'Frame skipped: {exc}', throttle_duration_sec=5.0)
             return
+        # Codes in view for the label reader: a retry's find counts until the
+        # next retry, so OCR keeps waiting while that code's page is fetched.
+        # Retries cost CPU, so none while a label is being read (that frame
+        # was already judged to hold no useful code), and after each one that
+        # finds nothing the next waits twice as long, up to 8 intervals.
+        in_view = codes
+        interval = self.get_parameter('qr_retry_interval').value
+        if codes:
+            self.retry_wait = interval
+        elif interval > 0:
+            now = time.monotonic()
+            busy = self.labels is not None and self.labels.busy
+            if not busy and now - self.retry_time >= max(self.retry_wait, interval):
+                self.retry_time = now
+                self.retry_codes = codes = self.retry_scan(plane)
+                self.retry_wait = interval if codes else min(2 * max(self.retry_wait, interval), 8 * interval)
+            in_view = self.retry_codes if now - self.retry_time < 2 * max(self.retry_wait, interval) else []
         for code in codes:
             if self.is_new(code):
                 self.report(code, msg)
+            match = SHORT_LINK_NUMBER.match(code.text.strip())
+            if match:
+                self.short_link_number = (match.group(1), time.monotonic())
         targets = [c for c in codes if len(c.corners) == 4 and self.target_pattern.search(c.text)]
         if targets:
             # The largest code in view is the nearest one: that is the part to pick.
             self.publish_target(max(targets, key=lambda c: area(c.corners)), msg)
-        self.offer_label(plane, codes)
+        self.offer_label(plane, in_view)
         if self.debug_publisher.get_subscription_count():
             self.publish_debug(msg, frame, codes)
+
+    def retry_scan(self, plane):
+        """Codes zbar cannot read at frame size: a QR a few pixels per module
+        wide, or soft from focus or JPEG. zbar on the frame scaled up first,
+        then OpenCV's WeChat decoder if this OpenCV has it. Corners come back
+        in the frame's own pixels, so the pose works as for any other code.
+        """
+        cv2 = self.cv2
+        if cv2 is None:
+            return []
+        zoom = self.get_parameter('qr_retry_zoom').value
+        try:
+            if zoom > 1:
+                big = np.ascontiguousarray(cv2.resize(plane, None, fx=zoom, fy=zoom,
+                                                      interpolation=cv2.INTER_CUBIC))
+                codes = self.scanner.scan_gray(big, big.shape[1], big.shape[0])
+                if codes:
+                    return [Code(c.kind, c.raw, c.quality, [(x / zoom, y / zoom) for x, y in c.corners])
+                            for c in codes]
+            if self.wechat is not None:
+                texts, points = self.wechat.detectAndDecode(plane)
+                return [Code('QR-Code', text.encode(), 1, square_or_none(corners, plane.shape))
+                        for text, corners in zip(texts, points) if text]
+        except (cv2.error, ValueError) as exc:
+            self.get_logger().warning(f'QR retry failed: {exc}', throttle_duration_sec=10.0)
+        return []
 
     def offer_label(self, plane, codes):
         """Hand a frame to OCR when no code in view gives the part's data.
@@ -229,6 +315,9 @@ class Vision(Node):
                 or self.labels.busy):
             return
         self.last_offer = now
+        # The reader takes one frame at a time, so this goes with that frame.
+        number, seen = self.short_link_number
+        self.offer_number = number if now - seen < 10.0 else None
         self.labels.offer(plane.copy())
 
     def is_new(self, code):
@@ -240,7 +329,7 @@ class Vision(Node):
         return previous is None or now - previous >= self.get_parameter('repeat_after').value
 
     def report(self, code, msg):
-        where = ' at {},{} {}x{}px'.format(*code.bbox) if code.bbox else ''
+        where = ' at {:.0f},{:.0f} {:.0f}x{:.0f}px'.format(*code.bbox) if code.bbox else ''
         self.get_logger().info(f'{code.kind} q={code.quality}{where} -> {code.text}')
         self.qr_publisher.publish(String(data=json.dumps({
             'text': code.text, 'kind': code.kind, 'quality': code.quality,

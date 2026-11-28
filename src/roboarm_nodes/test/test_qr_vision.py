@@ -123,3 +123,34 @@ def test_drawing_parser_reads_material_and_edges():
     assert row['edge_sides'] == 'top'
     assert row['edge_thickness_mm'] == '0.8'
     assert row['edge_jointing'] == 'yes'
+
+
+def test_wechat_corners_kept_only_when_they_outline_a_code():
+    # Seen on a label photo: the payload decoded, the "corners" the whole frame.
+    assert vision.square_or_none([[0, 0], [959, 0], [959, 1279], [0, 1279]], (1280, 960)) == []
+    assert vision.square_or_none([[0, 0], [5, 0]], (480, 640)) == []
+    corners = vision.square_or_none(np.array([[100, 100], [200, 102], [198, 200], [101, 199]], np.float32), (480, 640))
+    assert corners == [(100.0, 100.0), (200.0, 102.0), (198.0, 200.0), (101.0, 199.0)]
+
+
+def test_zbar_misses_a_small_code_the_zoomed_retry_reads():
+    import cv2
+    big = code_image()
+    small = cv2.resize(big, None, fx=0.16, fy=0.16, interpolation=cv2.INTER_AREA)  # ~1.6 px a module
+    frame = np.full((240, 320), 255, np.uint8)
+    frame[60:60 + small.shape[0], 80:80 + small.shape[1]] = small
+    node = SimpleNamespace(cv2=cv2, wechat=None, scanner=Scanner(),
+                           get_parameter=lambda name: SimpleNamespace(value=2.0),
+                           get_logger=lambda: None)
+    assert node.scanner.scan_gray(frame, 320, 240) == []  # too small for zbar as it is
+    codes = vision.Vision.retry_scan(node, frame)
+    assert [c.text for c in codes] == [PAYLOAD]
+    x, y, w, h = codes[0].bbox
+    assert 70 <= x <= 90 and 50 <= y <= 70  # corners mapped back to frame pixels
+
+
+def test_short_link_carries_the_label_number():
+    match = vision.SHORT_LINK_NUMBER.match('https://q.ifurn.pro/a/1/o/46GRjlAj/cc/60844/sz/350*200/cl/6566')
+    assert match and match.group(1) == '60844'
+    assert not vision.SHORT_LINK_NUMBER.match('https://de-q.ifurn.pro/v/p/mAGLvubp/37/1')
+    assert not vision.SHORT_LINK_NUMBER.match('https://example.com/a/1/cc/60844')
