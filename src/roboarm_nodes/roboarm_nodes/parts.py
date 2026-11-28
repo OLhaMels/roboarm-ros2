@@ -53,8 +53,8 @@ CSV_FIELDS = [
     "edge_jointing", "edge_curved", "edge_processing",
     "operations", "status",
     # "qr" (iFurn page) or "label" (OCR of the printed sticker); the label
-    # path also keeps how many sides are banded and the raw text it read.
-    "source", "edge_count", "label_text",
+    # path also keeps how many sides are banded.
+    "source", "edge_count",
 ]
 
 SIDES = {"t": "top", "b": "bottom", "l": "left", "r": "right"}

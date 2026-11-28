@@ -30,6 +30,7 @@ def test_viyar_layout():
     row = parse_label(VIYAR)
     assert (row["length_mm"], row["width_mm"], row["thickness_mm"]) == ("1877", "497", "18")
     assert row["part_id"] == "13" and row["quantity"] == "3"
+    assert row["order_id"] == "13"  # the label's "№" number is its order number
     assert row["order_name"] == "Коваленко Петро"
     assert row["material"] == "ДСП Сатин 18мм В/Ф"
     assert row["order_date"] == "30.09"
@@ -48,7 +49,7 @@ def test_kitchen_layout_with_decimal_sizes_and_cabinet_number():
     # "Р.788,4": a dot before the number and a decimal comma, as OCR reads "Р:788.4".
     assert (row["length_mm"], row["width_mm"], row["thickness_mm"]) == ("788.4", "430.4", "18")
     # "Н' №118" is the cabinet; the part is "Мо 21" (OCR's "№:21").
-    assert row["part_id"] == "21"
+    assert row["part_id"] == "21" and row["order_id"] == "21"
     assert row["quantity"] == "1"
 
 
@@ -56,7 +57,20 @@ def test_ifurn_printed_label():
     row = parse_label(IFURN)
     assert (row["length_mm"], row["width_mm"], row["thickness_mm"]) == ("686", "422", "18")
     assert (row["part_id"], row["piece"]) == ("142", "1")
-    assert (row["order_id"], row["order_code"]) == ("505365", "ЛВ-10073387")
+    # "#142" is the number people go by, not the "505365" the line starts with.
+    assert (row["order_id"], row["order_code"]) == ("142", "ЛВ-10073387")
+
+
+def test_hash_read_as_dollar_without_piece():
+    # Tesseract on an iFurn label: "#97-1" came out as "$97 -".
+    row = parse_label("488940 bona\n$97 -\ntp 60 x 482x18\n")
+    assert (row["part_id"], row["order_id"]) == ("97", "97")
+    assert "piece" not in row
+
+
+def test_long_number_sign_heads_the_label():
+    row = parse_label("№ 1101287\nДеталь №4/25\n577 x 1076 x 18\n")
+    assert row["order_id"] == "1101287"
 
 
 def test_underscore_sizes_with_underscores_lost():
@@ -64,8 +78,12 @@ def test_underscore_sizes_with_underscores_lost():
     assert (row["length_mm"], row["width_mm"], row["thickness_mm"]) == ("350", "200", "18")
     assert row["order_date"] == "2026-10-07"
     assert "swiss-krono" in row["material"]
+    assert row["order_id"] == "60844"
     row = parse_label("60844\n350_200_18\n")
-    assert row["length_mm"] == "350"
+    assert row["length_mm"] == "350" and row["order_id"] == "60844"
+    # As OCR gave it on a photo: the number twice on one line, from two copies of the label.
+    row = parse_label("Реставрація дверей\n60844 3 12 60844\n350_200_18\n2026 1007 1056\n")
+    assert row["order_id"] == "60844"
 
 
 @pytest.mark.parametrize("text", [
@@ -90,9 +108,11 @@ def test_implausible_sizes_are_skipped():
 def test_label_row_fills_csv_columns():
     row = label_row(parse_label(VIYAR), VIYAR)
     assert row["source"] == "label"
-    assert "OCR" in row["status"]
+    assert row["status"] == "ok, from label text (OCR)"
+    # The raw text is published for debugging but kept out of parts.csv.
     assert "1877 х 497 х 18" in row["label_text"]
-    assert set(row) <= set(CSV_FIELDS)
+    assert "label_text" not in CSV_FIELDS
+    assert set(row) - {"label_text"} <= set(CSV_FIELDS)
 
 
 class FakeTesseract:

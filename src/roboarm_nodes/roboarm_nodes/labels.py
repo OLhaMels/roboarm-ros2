@@ -42,9 +42,12 @@ UNDERSCORE_DIMS_RE = re.compile(r"(?<![\d_])(\d{2,4})_(\d{2,4})_(\d{1,2})(?![\d_
 QUANTITY_RE = re.compile(r"(?<![A-Za-zА-Яа-яІіЇїЄє])[KК]\s*[:.;]\s*(\d{1,3})\b")
 # "№:13", "Nº 21", "No:9" - OCR reads № many ways. "№:" with a colon is the
 # part number; "Н:№118" on the same label is the cabinet, so it ranks lower.
-NUMBER_SIGN_RE = re.compile(r"(?:№|N[oO°º2]|Ne|М[oо](?=\s+\d))\s*([:.]?)\s*(\d{1,5})\b(?:\s*\(\s*\d+\s*[:;]\s*(\d+)\s*\))?")
-# "#142-1": part 142, piece 1
-HASH_RE = re.compile(r"#\s*(\d{1,5})\s*[-–]\s*(\d{1,3})\b")
+NUMBER_SIGN_RE = re.compile(r"(?:№|N[oO°º2]|Ne|М[oо](?=\s+\d))\s*([:.]?)\s*(\d{1,8})\b(?:\s*\(\s*\d+\s*[:;]\s*(\d+)\s*\))?")
+# "#142-1": part 142, piece 1. OCR often reads the "#" as "$" and loses the piece.
+HASH_RE = re.compile(r"[#$]\s*(\d{1,5})\s*[-–](?:\s*(\d{1,3})\b)?")
+# Labels with no "№"/"#" number ("Реставрація дверей") print the order
+# number alone at the start of a line: "60844".
+LEAD_NUMBER_RE = re.compile(r"^\s*(\d{5,7})\b(?![.,:/_-]\d)", re.M)
 ORDER_CODE_RE = re.compile(r"\b([ЛL][ВB])\s*[-–]?\s*(\d{6,9})\b")
 # "488940 Шевчук ЛВ-10070933", "505365 Реставрац ЛВ-..."
 ORDER_LINE_RE = re.compile(r"\b(\d{5,6})\s+([А-ЯІЇЄҐA-Z][\w'’ -]{2,40}?)\s+[ЛL][ВB]")
@@ -93,32 +96,43 @@ def parse_label(text):
         row["quantity"] = match.group(1)
     match = HASH_RE.search(text)
     if match:
-        row.update(part_id=match.group(1), piece=match.group(2))
+        row["part_id"] = match.group(1)
+        if match.group(2):
+            row["piece"] = match.group(2)
     else:
-        # Best: "№:" with a colon, then one followed by "(1:21)", then the
-        # last on the label (the cabinet's "Н:№118" is printed above it).
+        # Best: a long one ("№ 1101287" heads its label; "Деталь №4/25" is
+        # small print below), then "№:" with a colon, then one followed by
+        # "(1:21)", then the last on the label (the cabinet's "Н:№118" is
+        # printed above the part's "№21").
         matches = list(NUMBER_SIGN_RE.finditer(text))
         if matches:
-            chosen = max(enumerate(matches), key=lambda im: (bool(im[1].group(1)), bool(im[1].group(3)), im[0]))[1]
+            chosen = max(enumerate(matches), key=lambda im: (
+                len(im[1].group(2)) >= 5, bool(im[1].group(1)), bool(im[1].group(3)), im[0]))[1]
             row["part_id"] = chosen.group(2)
             if chosen.group(3):
                 row["piece"] = chosen.group(3)
+
+    # The label's own number, the one people go by: the "№"/"#" number,
+    # or on labels without one the number alone at the start of a line.
+    if row.get("part_id"):
+        row["order_id"] = row["part_id"]
+    else:
+        match = LEAD_NUMBER_RE.search(text)
+        if match:
+            row["order_id"] = match.group(1)
 
     match = ORDER_CODE_RE.search(text)
     if match:
         row["order_code"] = "ЛВ-" + match.group(2)
     match = ORDER_LINE_RE.search(text)
     if match:
-        row.update(order_id=match.group(1), order_name=match.group(2).strip())
+        row["order_name"] = match.group(2).strip()
     else:
         match = PERSON_RE.search(text)
         if match:
             person = match.group(1).strip()
             number = re.match(r"(\d{4,6})[_\s]+(.*)", person)
-            if number:
-                row.update(order_id=number.group(1), order_name=number.group(2).replace("_", " ").strip())
-            else:
-                row["order_name"] = person
+            row["order_name"] = (number.group(2).replace("_", " ").strip() if number else person)
         else:
             match = NAME_DATE_RE.search(text)
             if match:
@@ -367,8 +381,9 @@ def read_label(gray, tesseract, upscale=1.5, good_enough=8, budget=45.0):
 
 def label_row(row, text):
     """A parse_label() result as a complete parts.csv row."""
+    # The raw text goes to /vision/part for debugging, not into parts.csv.
     full = {"scanned_at": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "label",
-            "status": "ok, from label text (OCR) - check before use",
+            "status": "ok, from label text (OCR)",
             "label_text": " | ".join(line.strip() for line in text.splitlines() if line.strip())}
     full.update(row)
     return full
